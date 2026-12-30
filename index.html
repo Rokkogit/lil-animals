@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lil animals</title>
+<style>
+:root{color-scheme:light;--ink:#40200f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#ffbe85;color:var(--ink);font:17px/1.4 ui-rounded,"SF Pro Rounded",Nunito,system-ui,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+video,#scene{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}#scene{touch-action:none}
+button{font:inherit;font-weight:700;color:#fff;border:0;border-radius:99px;min-height:48px;padding:0 22px;background:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+#touch{background:#fff;color:var(--ink)}
+[hidden]{display:none!important}
+#start{position:fixed;inset:0;overflow:auto;display:flex;flex-direction:column;justify-content:flex-end;gap:14px;padding:24px max(24px,calc(50vw - 220px)) calc(28px + env(safe-area-inset-bottom));pointer-events:none}
+#start button{pointer-events:auto}
+h1{font-size:48px;line-height:1;margin:0}p,ul{margin:0}ul{padding:0;list-style:none}small{font-size:14px}
+#top{position:fixed;top:calc(12px + env(safe-area-inset-top));left:12px;right:12px;display:flex;gap:10px;justify-content:space-between;align-items:flex-start;font-weight:700;pointer-events:none}
+#top>*{background:#fff;color:var(--ink);border-radius:20px;padding:10px 16px}
+#call{position:fixed;left:50%;translate:-50% 0;bottom:calc(16px + env(safe-area-inset-bottom));white-space:nowrap}
+#cur{position:fixed;left:-20px;top:-20px;width:40px;height:40px;border-radius:50%;border:4px solid #fff;box-shadow:0 0 0 2px #0004;pointer-events:none}
+#cur.pinch{background:#ffd23f;scale:.5}#cur.palm{scale:1.7}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js"}}</script>
+</head>
+<body>
+<video id="video" playsinline muted autoplay hidden></video>
+<canvas id="scene" aria-label="Little animals"></canvas>
+<div id="cur" hidden></div>
+<div id="top" hidden><div id="say" role="status"></div><div id="count"></div></div>
+<button id="call" hidden>Call them over</button>
+<main id="start">
+  <h1>Lil animals</h1>
+  <p>Hold your phone in one hand and point it at a table. Reach in front of the camera with your other hand.</p>
+  <ul>
+    <li><b>Pinch</b> an animal to pick it up. Let go to put it down.</li>
+    <li><b>Open palm</b> over one to pet it.</li>
+    <li>Get all five into the <b>basket</b>.</li>
+  </ul>
+  <button id="go">Use my camera</button>
+  <button id="touch">Use touch instead</button>
+  <small id="note">Your camera video stays on this phone.</small>
+</main>
+<script type="module">
+import * as THREE from 'three';
+import { openHand, whyNot, gesture, handDepth, nearest } from './hand.js';
+import { KINDS, basket } from './animals.js';
+const $ = id => document.getElementById(id), rnd = (a, b) => a + Math.random() * (b - a);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// --- scene. Units are metres. The phone is at the origin and the table is HEIGHT below it.
+const FOV = 60, HEIGHT = 0.55, HOME = V(0, -HEIGHT, -0.48);
+const gl = new THREE.WebGLRenderer({ canvas: $('scene'), antialias: true, alpha: true });
+gl.setPixelRatio(Math.min(devicePixelRatio, 2)); gl.shadowMap.enabled = true;
+const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(FOV, 1, 0.02, 20);
+scene.add(new THREE.HemisphereLight('#fff', '#d9a87c', 2.2));
+const sun = new THREE.DirectionalLight('#fff', 2.2); sun.position.set(-0.8, 1.5, 0.3); sun.target.position.set(0, -HEIGHT, -0.8); sun.castShadow = true;
+Object.assign(sun.shadow.camera, { left: -1, right: 1, top: 1, bottom: -1, near: 0.1, far: 5 }); sun.shadow.mapSize.set(1024, 1024); sun.shadow.bias = -0.002;
+scene.add(sun, sun.target);
+const table = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.ShadowMaterial({ opacity: 0.28 }));
+table.rotation.x = -Math.PI / 2; table.position.y = -HEIGHT; table.receiveShadow = true; scene.add(table);
+const nest = basket(); nest.position.copy(HOME); nest.scale.setScalar(0.85); scene.add(nest);
+function size() { gl.setSize(innerWidth, innerHeight, false); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); }
+addEventListener('resize', size); size();
+
+// --- animals
+let pets = [], held = null, won = false;
+function hatch() {
+  pets.forEach(p => scene.remove(p.g)); held = null; won = false;
+  pets = Object.keys(KINDS).map((kind, i) => {
+    const g = new THREE.Group(), body = KINDS[kind](); body.scale.setScalar(0.01); g.add(body); scene.add(g);
+    const s = [[-0.14, -0.72], [0.13, -0.78], [0, -0.98], [-0.22, -1.02], [0.21, -1.04]][i];
+    g.position.set(s[0], -HEIGHT, s[1]);
+    return { kind, g, body, mode: 'idle', wait: rnd(0.5, 3), yaw: rnd(-0.6, 0.6), vy: 0, love: 0 };
+  });
+  $('call').textContent = 'Call them over';
+}
+const spot = p => {
+  const c = p.g.position.clone(); c.y += 0.05; const dist = c.distanceTo(cam.position); c.project(cam);
+  return { p, x: (c.x + 1) / 2 * innerWidth, y: (1 - c.y) / 2 * innerHeight, r: 0.06 * focal() / dist, ahead: c.z < 1 };
+};
+const focal = () => innerHeight / 2 / Math.tan(FOV * Math.PI / 360);
+const at = (x, y, depth) => V((x - innerWidth / 2) / focal() * depth, (innerHeight / 2 - y) / focal() * depth, -depth).applyQuaternion(cam.quaternion);
+const loose = () => pets.filter(p => p.mode !== 'basket');
+
+function step(p, dt, t) {
+  const o = p.g.position; p.love = Math.max(0, p.love - dt);
+  if (p.mode === 'idle' && !p.love && (p.wait -= dt) < 0) {
+    const to = V(rnd(-0.3, 0.3), -HEIGHT, rnd(-1.1, -0.66)), d = to.sub(o); d.y = 0; d.setLength(Math.min(d.length(), 0.09));
+    p.from = o.clone(); p.to = o.clone().add(d); p.t = 0; p.yaw = Math.atan2(d.x, d.z); p.mode = 'hop';
+  }
+  if (p.mode === 'hop') {
+    p.t = Math.min(1, p.t + dt / 0.35); o.lerpVectors(p.from, p.to, p.t); o.y = -HEIGHT + Math.sin(p.t * Math.PI) * 0.035;
+    if (p.t === 1) { p.mode = 'idle'; p.wait = Math.random() < 0.6 ? 0.08 : rnd(1, 4); }
+  }
+  if (p.mode === 'fall') {
+    p.vy -= 3 * dt; o.y += p.vy * dt;
+    if (o.y <= -HEIGHT) { o.y = -HEIGHT; p.vy *= -0.35; if (p.vy < 0.15) { p.mode = 'idle'; p.wait = rnd(0.6, 2); p.yaw = Math.atan2(-o.x, -o.z); } }
+  }
+  if (p.mode === 'basket') { o.lerp(p.seat, 1 - 0.002 ** dt); p.yaw = p.face; }
+  const turn = Math.atan2(Math.sin(p.yaw - p.g.rotation.y), Math.cos(p.yaw - p.g.rotation.y));
+  p.g.rotation.y += turn * Math.min(1, dt * 10);
+  p.body.rotation.z = p.mode === 'held' ? Math.sin(t * 14) * 0.16 : 0;
+  const puff = p.love ? Math.sin(t * 16) * 0.05 : Math.sin(t * 3 + p.g.id) * 0.02;
+  p.body.scale.set(0.01 * (1 - puff / 2), 0.01 * (1 + puff), 0.01 * (1 - puff / 2));
+}
+
+function pick(p, depth) { held = p; p.mode = 'held'; p.depth = depth; squeak(p.kind); buzz(); }
+function carry(x, y, depth) {
+  held.depth += (depth - held.depth) * 0.15;
+  const to = at(x, y, held.depth); to.y -= 0.1; // hangs by the scruff
+  held.g.position.lerp(to, 0.45); held.yaw = Math.atan2(-held.g.position.x, -held.g.position.z);
+}
+function drop(x, y) {
+  const p = held; held = null; if (!p) return;
+  const n = nest.position.clone().project(cam), nx = (n.x + 1) / 2 * innerWidth, ny = (1 - n.y) / 2 * innerHeight;
+  // Judge the basket by where it looks on screen: depth from one camera is too rough to aim with.
+  const reach = 0.15 * focal() / nest.position.length();
+  if (n.z < 1 && Math.min(Math.hypot(x - nx, y - ny), Math.hypot(x - nx, y + reach * 0.6 - ny)) < reach) {
+    const i = pets.filter(q => q.mode === 'basket').length, a = i / 5 * Math.PI * 2;
+    p.seat = nest.position.clone().add(V(Math.sin(a) * 0.058, 0.02, Math.cos(a) * 0.058)); p.face = a; p.mode = 'basket'; hearts(p, 4); squeak(p.kind, 1.4);
+    if (!loose().length) { won = true; pets.forEach(q => hearts(q, 4)); $('call').textContent = 'Play again'; }
+    return;
+  }
+  // Land somewhere it can be reached again.
+  const o = p.g.position; o.x = THREE.MathUtils.clamp(o.x, -0.4, 0.4); o.z = THREE.MathUtils.clamp(o.z, -1.1, -0.62); p.mode = 'fall'; p.vy = 0;
+}
+
+// --- hearts and squeaks
+const hc = document.createElement('canvas'); hc.width = hc.height = 64;
+{ const k = hc.getContext('2d'); k.fillStyle = '#ff4d79'; k.beginPath(); k.moveTo(32, 58); k.bezierCurveTo(-18, 24, 14, -8, 32, 16); k.bezierCurveTo(50, -8, 82, 24, 32, 58); k.fill(); }
+const hm = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(hc), depthTest: false });
+let love = [];
+function hearts(p, n) { for (let i = 0; i < n && love.length < 60; i++) { const s = new THREE.Sprite(hm); s.scale.setScalar(rnd(0.018, 0.032)); s.position.copy(p.g.position).add(V(rnd(-0.05, 0.05), rnd(0.08, 0.13), rnd(-0.03, 0.03))); s.life = rnd(0.7, 1.2); scene.add(s); love.push(s); } }
+let audio;
+const PITCH = { bunny: 900, chick: 1500, frog: 260, fox: 620, piglet: 430 };
+function squeak(kind, k = 1) {
+  if (!audio) return;
+  const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime, f = PITCH[kind] * k;
+  o.type = 'triangle'; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f * 1.5, t + 0.07); o.frequency.exponentialRampToValueAtTime(f, t + 0.16);
+  v.gain.setValueAtTime(0.18, t); v.gain.exponentialRampToValueAtTime(0.001, t + 0.18); o.connect(v).connect(audio.destination); o.start(t); o.stop(t + 0.2);
+}
+const buzz = () => navigator.vibrate?.(15);
+
+// --- looking around: tilt sensor if there is one, otherwise drag
+const q0 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), e = new THREE.Euler(), zee = V(0, 0, 1), up = V(0, 1, 0);
+let tilt = null, base = null, yaw = 0, pitch = -0.95;
+addEventListener('deviceorientation', ev => { if (ev.beta !== null) tilt = ev; });
+function look() {
+  if (!tilt) { cam.rotation.set(pitch, yaw, 0, 'YXZ'); cam.updateMatrixWorld(); return; }
+  const r = Math.PI / 180, turn = (screen.orientation?.angle ?? window.orientation ?? 0) * r;
+  cam.quaternion.setFromEuler(e.set(tilt.beta * r, (tilt.alpha ?? 0) * r, -tilt.gamma * r, 'YXZ')).multiply(q0).multiply(new THREE.Quaternion().setFromAxisAngle(zee, -turn));
+  if (base === null) {
+    // Forward plus up gives a heading even when the phone points straight down.
+    const f = V(0, 0, -1).applyQuaternion(cam.quaternion).add(V(0, 1, 0).applyQuaternion(cam.quaternion)); base = -Math.atan2(-f.x, -f.z);
+  }
+  cam.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(up, base)); cam.updateMatrixWorld();
+}
+
+// --- touch / mouse
+let finger = null;
+const pad = $('scene');
+pad.onpointerdown = ev => {
+  if (!$('start').hidden || finger) return;
+  pad.setPointerCapture(ev.pointerId); finger = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+  if (held) return;
+  const s = nearest(loose().map(spot).filter(s => s.ahead), ev.clientX, ev.clientY); if (s) { pick(s.p, 0.6); finger.has = true; }
+};
+pad.onpointermove = ev => {
+  if (finger?.id !== ev.pointerId) return;
+  if (!finger.has && !tilt) { yaw += (ev.clientX - finger.x) * 0.003; pitch = THREE.MathUtils.clamp(pitch + (ev.clientY - finger.y) * 0.003, -1.4, 0.2); }
+  finger.x = ev.clientX; finger.y = ev.clientY;
+};
+pad.onpointerup = pad.onpointercancel = ev => { if (finger?.id !== ev.pointerId) return; if (finger.has) drop(finger.x, finger.y); finger = null; };
+
+// --- hand
+const video = $('video');
+let tracker, mirror = false, lastVideo = -1, seen = 0, hx = 0, hy = 0, g = 'none', away = 0, depth = 0.5, hand = false;
+function track(now) {
+  if (!tracker || finger?.has || video.readyState < 2 || video.currentTime === lastVideo) return;
+  lastVideo = video.currentTime;
+  const lm = tracker.detectForVideo(video, now).landmarks[0], vw = video.videoWidth, vh = video.videoHeight;
+  if (!lm) { if (hand && now - seen > 400) { if (held) drop(hx, hy); hand = false; g = 'none'; } return; }
+  g = gesture(lm, vw / vh, g);
+  // Same crop as object-fit: cover, so the cursor lands on your real fingers.
+  const k = Math.max(innerWidth / vw, innerHeight / vh), [a, b] = g === 'palm' && !held ? [0, 9] : [4, 8]; // let go at the fingertips, not the palm
+  const X = innerWidth / 2 + ((lm[a].x + lm[b].x) / 2 - 0.5) * vw * k * (mirror ? -1 : 1), Y = innerHeight / 2 + ((lm[a].y + lm[b].y) / 2 - 0.5) * vh * k;
+  const s = hand ? Math.min(0.85, 0.3 + Math.hypot(X - hx, Y - hy) / 80) : 1;
+  hx += (X - hx) * s; hy += (Y - hy) * s; hand = true; seen = now;
+  depth = handDepth(Math.hypot((lm[0].x - lm[9].x) * vw, (lm[0].y - lm[9].y) * vh) * k, focal());
+
+  if (g === 'pinch') { away = 0; if (!held) { const n = nearest(loose().map(spot).filter(s => s.ahead), hx, hy); if (n) pick(n.p, depth); } }
+  else if (held && ++away > 3) drop(hx, hy); // a few bad frames must not drop it
+  if (g === 'palm' && !held) {
+    const n = nearest(pets.map(spot).filter(s => s.ahead), hx, hy);
+    if (n) { if (!n.p.love) squeak(n.p.kind, 1.2); n.p.love = 0.5; if (Math.random() < 0.15) hearts(n.p, 1); }
+  }
+}
+
+// --- start and loop
+function play(cameraOn) {
+  $('start').hidden = true; $('top').hidden = $('call').hidden = false; pitch = -0.68; yaw = 0; base = null; hatch();
+  try { audio ??= new AudioContext(); audio.resume(); } catch {}
+  navigator.wakeLock?.request('screen').catch(() => {});
+}
+$('touch').onclick = () => play();
+$('go').onclick = async () => {
+  $('go').disabled = true; $('note').textContent = 'Allow motion and camera when your phone asks.';
+  try { audio ??= new AudioContext(); } catch {}
+  try {
+    // iPhones only allow the motion question straight from a tap, so it comes before the camera.
+    await globalThis.DeviceOrientationEvent?.requestPermission?.().catch(() => {});
+    video.hidden = false;
+    tracker = await openHand(video, t => $('note').textContent = t);
+    // A laptop webcam faces you, so it reads better mirrored.
+    mirror = video.srcObject.getVideoTracks()[0].getSettings().facingMode !== 'environment';
+    video.style.transform = mirror ? 'scaleX(-1)' : ''; play();
+  } catch (err) { video.hidden = true; console.error(err); $('note').textContent = whyNot(err); }
+  $('go').disabled = false;
+};
+$('call').onclick = () => { base = null; yaw = 0; pitch = -0.68; if (won) hatch(); };
+hatch();
+
+function hint() {
+  if (won) return 'You got them all!';
+  if (held) return 'Take it to the basket';
+  if (!loose().some(p => { const s = spot(p); return s.ahead && s.x > 0 && s.x < innerWidth && s.y > 0 && s.y < innerHeight; })) return 'Point at the table, or call them over';
+  if (tracker && !hand) return 'Reach in front of the camera';
+  return tracker ? 'Pinch an animal' : 'Drag an animal';
+}
+const text = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+let prev = 0;
+gl.setAnimationLoop(now => {
+  const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+  if ($('start').hidden) look(); else { cam.rotation.set(-0.92, 0, 0); cam.updateMatrixWorld(); }
+  nest.visible = $('start').hidden;
+  track(now);
+  if (held) finger?.has ? carry(finger.x, finger.y, 0.6) : carry(hx, hy, depth);
+  pets.forEach(p => step(p, dt, now / 1000));
+  love = love.filter(s => { s.life -= dt; s.position.y += dt * 0.09; if (s.life > 0) return true; scene.remove(s); return false; });
+  $('cur').hidden = !hand; $('cur').className = g; $('cur').style.translate = `${hx}px ${hy}px`;
+  text($('say'), hint()); text($('count'), `${pets.length - loose().length} of ${pets.length}`);
+  gl.render(scene, cam);
+});
+</script>
+</body>
+</html>
